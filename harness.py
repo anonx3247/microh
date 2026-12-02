@@ -1,11 +1,15 @@
 import argparse
 import asyncio
+import functools
+import inspect
 import os
 import sys
 from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import httpx
 from pydantic import BaseModel
@@ -24,6 +28,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.usage import UsageLimits
 
 DEFAULT_MODEL = "anthropic:claude-sonnet-5-5"
 MAX_OUTPUT_CHARS = 20_000
@@ -172,14 +177,41 @@ async def Edit(path: str, content: str, replacement: str) -> str:
     return f"Edited {path}"
 
 
-def build_agent(model: str | Model, max_tokens: int = 4096) -> Agent[Deps, FinalAnswer]:
+Tool = Callable[..., Any]
+TOOLS: dict[str, Tool] = {
+    "WebSearch": WebSearch,
+    "Bash": Bash,
+    "Read": Read,
+    "Edit": Edit,
+}
+TOOL_RETRIES = 10
+
+
+def report_errors(tool: Tool) -> Tool:
+    @functools.wraps(tool)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            result = tool(*args, **kwargs)
+            return await result if inspect.isawaitable(result) else result
+        except Exception as error:  # noqa: BLE001
+            return f"Error: {error}" if str(error) else f"Error: {type(error).__name__}"
+
+    return wrapper
+
+
+def build_agent(
+    model: str | Model,
+    tools: Sequence[Tool] = tuple(TOOLS.values()),
+    max_tokens: int = 4096,
+) -> Agent[Deps, FinalAnswer]:
     return Agent(
         model,
         model_settings=ModelSettings(max_tokens=max_tokens),
         deps_type=Deps,
         instructions=SYSTEM_PROMPT,
-        tools=[WebSearch, Bash, Read, Edit],
+        tools=[report_errors(tool) for tool in tools],
         output_type=ToolOutput(FinalAnswer, name="final_answer"),
+        retries=TOOL_RETRIES,
     )
 
 
@@ -290,7 +322,12 @@ async def run_once(
     live: bool,
     verbosity: int,
 ) -> AgentRunResult[FinalAnswer]:
-    async with agent.iter(prompt, deps=deps, message_history=history) as run:
+    async with agent.iter(
+        prompt,
+        deps=deps,
+        message_history=history,
+        usage_limits=UsageLimits(request_limit=None),
+    ) as run:
         async for node in run:
             if Agent.is_model_request_node(node):
                 while not deps.finished.empty():
@@ -307,9 +344,14 @@ async def run_once(
 
 
 async def run_harness(
-    prompt: str, model: str, live: bool, verbosity: int, max_tokens: int = 4096
+    prompt: str,
+    model: str,
+    live: bool = False,
+    verbosity: int = 1,
+    max_tokens: int = 4096,
+    tools: Sequence[Tool] = tuple(TOOLS.values()),
 ) -> str:
-    agent = build_agent(model, max_tokens)
+    agent = build_agent(model, tools, max_tokens)
     deps = Deps()
     history: list[ModelMessage] = []
     result = await run_once(agent, prompt, history, deps, live, verbosity)
@@ -340,11 +382,19 @@ def main() -> None:
         "-m", "--model", default=os.environ.get("HARNESS_MODEL", DEFAULT_MODEL)
     )
     parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument(
+        "--disable",
+        nargs="+",
+        default=[],
+        choices=list(TOOLS),
+        help="tools to turn off",
+    )
     args = parser.parse_args()
     prompt: str = args.prompt if args.prompt is not None else sys.stdin.read()
     verbosity = max(1, min(4, args.verbose))
+    tools = [tool for name, tool in TOOLS.items() if name not in args.disable]
     answer = asyncio.run(
-        run_harness(prompt, args.model, args.live, verbosity, args.max_tokens)
+        run_harness(prompt, args.model, args.live, verbosity, args.max_tokens, tools)
     )
     print(answer)
 
