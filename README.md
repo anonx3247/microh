@@ -4,5 +4,3 @@ A small ~300 LOC python harness that handles almost any agent and gives it WebSe
 Built with Pydantic AI
 
 ![demo](demo.svg)
-
-Recording: [`microh.cast`](microh.cast) (play with `asciinema play microh.cast`)
